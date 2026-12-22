@@ -1,0 +1,99 @@
+name: YL Android device check
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: 'Successful YL Android workflow run ID'
+        type: string
+        default: '51002658788'
+        required: true
+  push:
+    paths:
+      - '.github/workflows/yl-device-test.yml'
+permissions:
+  actions: read
+  contents: read
+jobs:
+  device:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build || '51002658788' }}
+          name: YL-Studio.apk
+          skip-decompress: true
+      - name: Install and exercise the signed app
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+          sha256sum YL-Studio.apk
+          if [[ "${{ github.event_name }}" == push ]]; then
+            echo "c75ec5339c59f40859a72c20ce4fe3c7272a6ccd89d0081144d43f6df35445e6  YL-Studio.apk" | sha256sum -c -
+          fi
+          sudo setfacl -m u:"$(id -un)":rw /dev/kvm || sudo chown "$(id -u)" /dev/kvm
+          sdkmanager --list > packages.txt
+          img="system-images;android-35;google_apis;x86_64"
+          for api in 37 36; do
+            if grep -q "system-images;android-$api;google_apis;x86_64" packages.txt; then
+              img="system-images;android-$api;google_apis;x86_64"
+              break
+            fi
+          done
+          echo "Device image $img"
+          sdkmanager --install "emulator" "$img" > install.txt || { tail -c 1200 install.txt; exit 1; }
+          echo no | avdmanager create avd --force -n yltest -k "$img" --device pixel_5
+          adb start-server
+          emulator -avd yltest -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -camera-front none -memory 3072 -cores 2 > emu.txt 2>&1 &
+          trap 'adb emu kill >/dev/null 2>&1 || true' EXIT
+          trap 'tail -n 25 emu.txt; adb logcat -d -t 350 | grep -E "AndroidRuntime|chromium|MainActivity" | tail -n 18 || true' ERR
+          timeout 150 adb wait-for-device
+          timeout 210 bash -c 'until [[ $(adb shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; do sleep 3; done'
+          echo "Android release $(adb shell getprop ro.build.version.release)"
+          adb shell input keyevent 82
+          adb shell settings put global window_animation_scale 0
+          adb shell settings put global transition_animation_scale 0
+          adb shell settings put global animator_duration_scale 0
+          adb install -r YL-Studio.apk
+          adb shell am start -W -n cn.yl.pump.studio/.Main
+          sleep 6
+          python3 - <<'TEST'
+          import time,subprocess,re,xml.etree.ElementTree as ET
+          def shell(*args):
+              return subprocess.check_output(['adb','shell',*map(str,args)],timeout=25).decode('utf-8','replace')
+          def find(label):
+              for attempt in range(4):
+                  time.sleep(1)
+                  try:
+                      shell('uiautomator','dump','/sdcard/screen.xml')
+                      doc=ET.fromstring(shell('cat','/sdcard/screen.xml'))
+                      nodes=[n for n in doc.iter('node') if n.get('package')=='cn.yl.pump.studio']
+                      labels=[n.get('text') or n.get('content-desc') or '' for n in nodes]
+                      for n,t in zip(nodes,labels):
+                          if t.strip()==label or (len(label)>3 and label in t):
+                              print("Found",label,flush=True)
+                              return list(map(int,re.findall(r'\d+',n.get('bounds'))))
+                      print("Screen",labels[:30],flush=True)
+                  except Exception as e:
+                      print("Waiting for UI",e)
+              raise AssertionError("Missing "+label)
+          def tap(label):
+              x,y,r,b=find(label)
+              shell('input','tap',(x+r)//2,(y+b)//2)
+          find('今天拍什么？')
+          tap('脚本')
+          tap('打开提词器')
+          tap('开始')
+          tap('暂停')
+          tap('退出')
+          tap('复盘')
+          find('保存并分析')
+          tap('AI')
+          find('选择作品截图复盘')
+          tap('设置密钥')
+          find('DeepSeek API Key')
+          print("PASS: app launch, script, prompter, review, AI and native key dialog. No credentials submitted.")
+          TEST
+          adb shell pidof cn.yl.pump.studio
