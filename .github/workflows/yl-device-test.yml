@@ -16,7 +16,7 @@ permissions:
 jobs:
   device:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 7
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -44,25 +44,41 @@ jobs:
           done
           echo "Device image $img"
           sdkmanager --install "emulator" "$img" > install.txt || { tail -c 1200 install.txt; exit 1; }
+          export ANDROID_USER_HOME="$HOME/.android"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           echo no | avdmanager create avd --force -n yltest -k "$img" --device pixel_5
+          if [[ ! -f "$ANDROID_AVD_HOME/yltest.ini" ]]; then
+            ini="$(find "$HOME" "$RUNNER_TEMP" -name yltest.ini -type f -print -quit)"
+            test -n "$ini"
+            export ANDROID_AVD_HOME="$(dirname "$ini")"
+          fi
+          emulator -list-avds | grep yltest
           adb start-server
-          emulator -avd yltest -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none -camera-front none -memory 3072 -cores 2 > emu.txt 2>&1 &
-          trap 'adb emu kill >/dev/null 2>&1 || true' EXIT
-          trap 'tail -n 25 emu.txt; adb logcat -d -t 350 | grep -E "AndroidRuntime|chromium|MainActivity" | tail -n 18 || true' ERR
-          timeout 150 adb wait-for-device
+          emulator -avd yltest -no-window -gpu swiftshader -no-snapshot -noaudio -no-boot-anim -camera-back none -camera-front none -memory 3072 -cores 2 > emu.txt 2>&1 &
+          pid=$!
+          trap 'timeout 6 adb emu kill >/dev/null 2>&1 || true' EXIT
+          trap 'tail -n 25 emu.txt; timeout 6 adb logcat -d -t 350 | grep -E "AndroidRuntime|chromium|MainActivity" | tail -n 18 || true' ERR
+          for attempts in {1..60}; do
+            kill -0 "$pid"
+            if adb devices | grep -Eq '^emulator-[0-9]+[[:space:]]+device'; then break; fi
+            sleep 2
+          done
+          timeout 8 adb wait-for-device
           timeout 210 bash -c 'until [[ $(adb shell getprop sys.boot_completed | tr -d "\r") == 1 ]]; do sleep 3; done'
           echo "Android release $(adb shell getprop ro.build.version.release)"
-          adb shell input keyevent 82
+          timeout 25 adb shell input keyevent 82
           adb shell settings put global window_animation_scale 0
           adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
-          adb install -r YL-Studio.apk
-          adb shell am start -W -n cn.yl.pump.studio/.Main
+          timeout 50 adb install -r YL-Studio.apk
+          timeout 40 adb shell am start -W -n cn.yl.pump.studio/.Main
           sleep 6
           python3 - <<'TEST'
           import time,subprocess,re,xml.etree.ElementTree as ET
           def shell(*args):
-              return subprocess.check_output(['adb','shell',*map(str,args)],timeout=25).decode('utf-8','replace')
+              return subprocess.check_output(['adb','shell',*map(str,args)],timeout=10).decode('utf-8','replace')
           def find(label):
               for attempt in range(4):
                   time.sleep(1)
